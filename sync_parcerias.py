@@ -288,6 +288,19 @@ def parse_bool_env(valor: str | None, default: bool = False) -> bool:
 
 
 def normalizar_cnpj(valor: str) -> str:
+    # 1. Logo abaixo de normalizar_cnpj():
+    def normalizar_lista_cnpjs(valor: str) -> tuple[str, ...]:
+        """Aceita um ou mais CNPJs separados por vírgula, ponto e vírgula ou quebra de linha."""
+        if not isinstance(valor, str):
+            raise ValueError("CNPJ_ENTE_RECEBEDOR deve ser uma string.")
+        partes = [p.strip() for p in re.split(r"[,;\n]+", valor) if p.strip()]
+        if not partes:
+            raise ValueError("CNPJ_ENTE_RECEBEDOR não contém nenhum CNPJ válido.")
+        vistos: dict[str, None] = {}
+        for parte in partes:
+            vistos[normalizar_cnpj(parte)] = None
+        return tuple(vistos.keys())
+
     """Remove caracteres não numéricos e valida exatamente 14 dígitos (^[0-9]{14}$)."""
     if not isinstance(valor, str):
         raise ValueError("CNPJ deve ser uma string.")
