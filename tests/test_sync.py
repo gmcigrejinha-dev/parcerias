@@ -26,6 +26,14 @@ class TestNormalizacaoCnpj(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sp.normalizar_cnpj(invalido)
 
+    def test_lista_multiplos_cnpjs_deduplicados(self):
+        self.assertEqual(
+            sp.normalizar_lista_cnpjs(
+                "88.379.763/0001-36, 12.121.651/0001-19; 14.211.500/0001-87, 12121651000119"
+            ),
+            ("88379763000136", "12121651000119", "14211500000187"),
+        )
+
 
 class TestPaginacaoERetries(unittest.TestCase):
     def test_percorre_ate_total_pages(self):
