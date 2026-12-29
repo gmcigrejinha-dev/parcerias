@@ -1133,4 +1133,1185 @@ class SheetsWriter:
                     value_input_option="RAW",
                 ),
             )
-            if inicio + SHEETS_CHUNK_ROWS < total_
+            if inicio + SHEETS_CHUNK_ROWS < total_linhas:
+                self.sleep_fn(self.write_delay)
+
+        self.sleep_fn(self.write_delay)
+        return max(0, total_linhas - 1)
+
+    def escrever_controle(
+        self,
+        metadados: dict[str, str],
+        resumo_abas: list[list[Any]],
+    ) -> None:
+        matriz: list[list[Any]] = [["campo", "valor"]]
+        for chave, valor in metadados.items():
+            avisos: list[str] = []
+            matriz.append([chave, sanitizar_valor_celula(valor, "controle_texto", avisos)])
+
+        if resumo_abas:
+            matriz.append(["", ""])
+            matriz.append(["aba", "status", "linhas", "paginas", "detalhe"])
+            for item in resumo_abas:
+                avisos = []
+                matriz.append(
+                    [
+                        sanitizar_valor_celula(v, "controle_texto", avisos)
+                        for v in item
+                    ]
+                )
+
+        total_linhas = len(matriz)
+        total_colunas = max(len(r) for r in matriz)
+        ws = self._obter_ou_criar_aba(ABA_CONTROLE, total_linhas, total_colunas)
+        self._com_retry("limpar_controle", ws.clear)
+        self._com_retry(
+            "escrever_controle",
+            lambda: ws.update(values=matriz, range_name="A1", value_input_option="RAW"),
+        )
+
+
+def conectar_sheets(config: Config) -> SheetsWriter:
+    try:
+        cred_info = json.loads(config.google_credentials_json)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            "GOOGLE_CREDENTIALS_JSON não contém um JSON válido."
+        ) from exc
+
+    if not isinstance(cred_info, dict) or "client_email" not in cred_info:
+        raise ValueError(
+            "GOOGLE_CREDENTIALS_JSON não parece ser uma chave válida de Service Account."
+        )
+
+    credentials = Credentials.from_service_account_info(
+        cred_info, scopes=GOOGLE_SHEETS_SCOPES
+    )
+    gc = gspread.authorize(credentials)
+    spreadsheet = gc.open_by_key(config.spreadsheet_id)
+    return SheetsWriter(spreadsheet)
+
+
+# =============================================================================
+# ORQUESTRAÇÃO DA COLETA EM CASCATA E ESCRITA SEGURA
+# =============================================================================
+def _registrar_status(
+    resumo_abas: dict[str, dict[str, Any]],
+    aba: str,
+    status: str,
+    linhas: int = 0,
+    paginas: int = 0,
+    detalhe: str = "",
+) -> None:
+    resumo_abas[aba] = {
+        "status": status,
+        "linhas": linhas,
+        "paginas": paginas,
+        "detalhe": detalhe[:500],
+    }
+
+
+def _registrar_falha_endpoint(
+    ep: str,
+    exc: Exception,
+    falhas_endpoints: dict[str, str],
+    resumo_abas: dict[str, dict[str, Any]],
+    gravar: set[str],
+) -> None:
+    msg = str(exc)[:500]
+    falhas_endpoints[ep] = msg
+    logger.error("Falha em /%s (aba existente preservada): %s", ep, msg)
+    if ep in gravar and ep in ABAS_PRINCIPAIS:
+        _registrar_status(resumo_abas, ABAS_PRINCIPAIS[ep], "FALHA", detalhe=msg)
+    for aba_filha in FILHAS_POR_ENDPOINT.get(ep, ()):
+        if ep in gravar and EXTRAIR_ABAS_FILHAS.get(aba_filha, False):
+            _registrar_status(
+                resumo_abas,
+                aba_filha,
+                "FALHA_PAI",
+                detalhe=f"Pai /{ep} falhou; aba preservada.",
+            )
+
+
+def _marcar_dependencia_falhou(
+    ep: str,
+    motivo: str,
+    falhas_endpoints: dict[str, str],
+    resumo_abas: dict[str, dict[str, Any]],
+    gravar: set[str],
+) -> None:
+    falhas_endpoints[ep] = motivo
+    logger.warning("Endpoint /%s não executado (%s); aba existente preservada.", ep, motivo)
+    if ep in gravar and ep in ABAS_PRINCIPAIS:
+        _registrar_status(resumo_abas, ABAS_PRINCIPAIS[ep], "FALHA_PAI", detalhe=motivo)
+    for aba_filha in FILHAS_POR_ENDPOINT.get(ep, ()):
+        if ep in gravar and EXTRAIR_ABAS_FILHAS.get(aba_filha, False):
+            _registrar_status(resumo_abas, aba_filha, "FALHA_PAI", detalhe=motivo)
+
+
+def _executar_etapa_escrita(
+    writer: SheetsWriter,
+    nome_aba: str,
+    registros: list[dict[str, Any]],
+    pk: str | None,
+    paginas: int,
+    resumo_abas: dict[str, dict[str, Any]],
+    falhas_escrita: dict[str, str],
+    colunas_prioritarias: tuple[str, ...] = (),
+) -> None:
+    try:
+        linhas_gravadas = writer.escrever_tabela(
+            nome_aba=nome_aba,
+            registros=registros,
+            pk=pk,
+            colunas_prioritarias=colunas_prioritarias,
+        )
+        _registrar_status(resumo_abas, nome_aba, "OK", linhas=linhas_gravadas, paginas=paginas)
+        logger.info("Aba '%s' atualizada: %d linha(s).", nome_aba, linhas_gravadas)
+    except Exception as exc:  # noqa: BLE001
+        msg = str(exc)[:500]
+        falhas_escrita[nome_aba] = msg
+        logger.error("Erro ao gravar aba '%s': %s", nome_aba, msg)
+        _registrar_status(resumo_abas, nome_aba, "FALHA_ESCRITA", paginas=paginas, detalhe=msg)
+
+
+def executar_sincronizacao(
+    config: Config,
+    client: TransferegovClient | None = None,
+    writer: SheetsWriter | None = None,
+    endpoints_ativos: dict[str, bool] | None = None,
+) -> int:
+    """Executa o pipeline completo e retorna o exit code (0 = OK, 1 = falha obrigatória)."""
+    inicio_total = time.monotonic()
+    api = client or TransferegovClient()
+    sheets = writer or conectar_sheets(config)
+    ativos = dict(ENDPOINTS_ATIVOS if endpoints_ativos is None else endpoints_ativos)
+
+    logger.info(
+        "Iniciando sincronização | CNPJs=%s | FILTRAR_POR_IBGE=%s | FORCAR_ATUALIZACAO=%s",
+        ", ".join(mascarar_cnpj(c) for c in config.cnpjs_ente_recebedor),
+        config.filtrar_por_ibge,
+        config.forcar_atualizacao,
+    )
+
+    controle_anterior = sheets.ler_controle()
+    agora_verificacao = agora_utc_iso()
+    data_api: str | None = None
+
+    # 1. GET /data-atualizacao
+    if ativos.get("data-atualizacao", True):
+        try:
+            data_api = api.obter_data_atualizacao()
+            logger.info(
+                "/data-atualizacao -> API=%r | _controle=%r",
+                data_api,
+                controle_anterior.get("data_ultima_atualizacao_api"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Falha fatal em /data-atualizacao: %s", exc)
+            sheets.escrever_controle(
+                metadados={
+                    "data_ultima_atualizacao_api": controle_anterior.get(
+                        "data_ultima_atualizacao_api", ""
+                    ),
+                    "ultima_verificacao_em": agora_verificacao,
+                    "ultima_sincronizacao_em": controle_anterior.get(
+                        "ultima_sincronizacao_em", ""
+                    ),
+                    "cnpj_filtrado": config.cnpj_ente_recebedor,
+                    "status_geral": "FALHA",
+                    "duracao_segundos": f"{time.monotonic() - inicio_total:.2f}",
+                    "resumo_erros": f"data-atualizacao: {str(exc)[:400]}",
+                },
+                resumo_abas=[],
+            )
+            return 1
+
+        if not deve_atualizar_dados(
+            data_api=data_api,
+            data_salva=controle_anterior.get("data_ultima_atualizacao_api"),
+            forcar_atualizacao=config.forcar_atualizacao,
+            status_anterior=controle_anterior.get("status_geral"),
+        ):
+            logger.info(
+                "Sem nova carga na API (%s). Atualizando apenas ultima_verificacao_em em %s.",
+                data_api,
+                ABA_CONTROLE,
+            )
+            sheets.atualizar_ultima_verificacao(agora_verificacao)
+            return 0
+    else:
+        logger.warning(
+            "Endpoint 'data-atualizacao' está desativado em ENDPOINTS_ATIVOS; "
+            "sincronização seguirá sem curto-circuito."
+        )
+
+    gravar, somente_memoria, ignorados = resolver_plano_execucao(ativos)
+    executar = gravar | somente_memoria
+
+    resumo_abas: dict[str, dict[str, Any]] = {}
+    falhas_endpoints: dict[str, str] = {}
+    falhas_escrita: dict[str, str] = {}
+
+    for ep_ignorado, motivo in ignorados.items():
+        if ep_ignorado in ABAS_PRINCIPAIS:
+            _registrar_status(resumo_abas, ABAS_PRINCIPAIS[ep_ignorado], "IGNORADO", detalhe=motivo)
+
+    # Conjuntos de IDs compartilhados na cascata
+    ids_beneficiario: list[str] = []
+    ids_programa: set[str] = set()
+    ids_proposta: list[str] = []
+    ids_etapa_proposta: list[str] = []
+    ids_parceria: list[str] = []
+    ids_documento_habil: list[str] = []
+    ids_parceria_conta: list[str] = []
+    ids_conta_gf: list[str] = []
+    ids_historico_parceria: list[str] = []
+
+    def deve_executar(ep: str) -> bool:
+        return ep in executar
+
+    # -------------------------------------------------------------------------
+    # 2. GET /beneficiario_emenda_parlamentar
+    # -------------------------------------------------------------------------
+    ep = "beneficiario_emenda_parlamentar"
+    beneficiario_ok = False
+    if deve_executar(ep):
+        t0 = time.monotonic()
+        try:
+            brutos, pags = api.coletar_por_valores(
+                ep, "nr_cnpj_beneficiario_emenda", config.cnpjs_ente_recebedor
+            )
+            dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+            ids_beneficiario = coletar_ids_unicos(
+                dedup,
+                "id_beneficiario_emenda_parlamentar",
+                "id_beneficiario_emenda_parlamentar_programa",
+            )
+            ids_programa.update(coletar_ids_unicos(dedup, "id_programa"))
+
+            pais, filhos_ind = separar_array_aninhado(
+                dedup,
+                campo_array="indicacoes_beneficiario",
+                campos_fk=(
+                    "id_beneficiario_emenda_parlamentar_programa",
+                    "id_beneficiario_emenda_parlamentar",
+                ),
+                extrair_filhos=(ep in gravar and EXTRAIR_ABAS_FILHAS.get("beneficiario_indicacao", True)),
+            )
+            beneficiario_ok = True
+            logger.info(
+                "/%s: %d registro(s) únicos, %d página(s), %d ID(s) beneficiário (%.2fs).",
+                ep,
+                len(pais),
+                pags,
+                len(ids_beneficiario),
+                time.monotonic() - t0,
+            )
+            if ep in gravar:
+                _executar_etapa_escrita(
+                    sheets, ABAS_PRINCIPAIS[ep], pais, PKS_ENDPOINTS[ep], pags, resumo_abas, falhas_escrita
+                )
+                if EXTRAIR_ABAS_FILHAS.get("beneficiario_indicacao", True):
+                    _executar_etapa_escrita(
+                        sheets,
+                        "beneficiario_indicacao",
+                        filhos_ind,
+                        None,
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=(
+                            "id_beneficiario_emenda_parlamentar_programa",
+                            "id_beneficiario_emenda_parlamentar",
+                        ),
+                    )
+        except Exception as exc:  # noqa: BLE001
+            _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 3. GET /indicacao-beneficiario-emenda-parlamentar
+    # -------------------------------------------------------------------------
+    ep = "indicacao-beneficiario-emenda-parlamentar"
+    if deve_executar(ep):
+        if not beneficiario_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /beneficiario_emenda_parlamentar falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_por_valores(
+                    ep, "id_beneficiario_emenda_parlamentar", ids_beneficiario
+                )
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                logger.info(
+                    "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
+                    ep,
+                    len(dedup),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets, ABAS_PRINCIPAIS[ep], dedup, PKS_ENDPOINTS[ep], pags, resumo_abas, falhas_escrita
+                    )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 4. GET /proposta
+    # -------------------------------------------------------------------------
+    ep = "proposta"
+    proposta_ok = False
+    if deve_executar(ep):
+        t0 = time.monotonic()
+        try:
+            brutos, pags = api.coletar_por_valores(
+                ep, "cnpj_ente_recebedor", config.cnpjs_ente_recebedor
+            )
+            if config.filtrar_por_ibge and config.cd_ibge_recebedor is not None:
+                brutos_ibge, pags_ibge = api.listar_paginado(
+                    ep, filtros={"cd_ibge_recebedor": config.cd_ibge_recebedor}
+                )
+                brutos.extend(brutos_ibge)
+                pags += pags_ibge
+                logger.info(
+                    "/proposta complemento por cd_ibge_recebedor=%d: +%d registro(s) brutos.",
+                    config.cd_ibge_recebedor,
+                    len(brutos_ibge),
+                )
+
+            dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+            ids_proposta = coletar_ids_unicos(dedup, "id_proposta")
+            ids_programa.update(coletar_ids_unicos(dedup, "id_programa"))
+
+            pais, filhos_int = separar_array_aninhado(
+                dedup,
+                campo_array="intervenientes_proposta",
+                campos_fk=("id_proposta",),
+                extrair_filhos=(ep in gravar and EXTRAIR_ABAS_FILHAS.get("interveniente_proposta", True)),
+            )
+            pais, filhos_cat = separar_array_aninhado(
+                pais,
+                campo_array="categorias_despesa_proposta",
+                campos_fk=("id_proposta",),
+                extrair_filhos=(ep in gravar and EXTRAIR_ABAS_FILHAS.get("categoria_despesa_proposta", True)),
+            )
+            proposta_ok = True
+            logger.info(
+                "/%s: %d registro(s) únicos, %d página(s), %d ID(s) programa acumulados (%.2fs).",
+                ep,
+                len(pais),
+                pags,
+                len(ids_programa),
+                time.monotonic() - t0,
+            )
+            if ep in gravar:
+                _executar_etapa_escrita(
+                    sheets, ABAS_PRINCIPAIS[ep], pais, PKS_ENDPOINTS[ep], pags, resumo_abas, falhas_escrita
+                )
+                if EXTRAIR_ABAS_FILHAS.get("interveniente_proposta", True):
+                    _executar_etapa_escrita(
+                        sheets,
+                        "interveniente_proposta",
+                        filhos_int,
+                        None,
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_proposta",),
+                    )
+                if EXTRAIR_ABAS_FILHAS.get("categoria_despesa_proposta", True):
+                    _executar_etapa_escrita(
+                        sheets,
+                        "categoria_despesa_proposta",
+                        filhos_cat,
+                        None,
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_proposta",),
+                    )
+        except Exception as exc:  # noqa: BLE001
+            _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 5. GET /programa
+    # -------------------------------------------------------------------------
+    ep = "programa"
+    if deve_executar(ep):
+        fontes_esperadas_ok = (
+            (not deve_executar("proposta") or proposta_ok)
+            and (not deve_executar("beneficiario_emenda_parlamentar") or beneficiario_ok)
+        )
+        if not fontes_esperadas_ok and not ids_programa:
+            _marcar_dependencia_falhou(
+                ep, "Fontes de id_programa falharam.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_por_valores(ep, "id_programa", sorted(ids_programa))
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+
+                pais = dedup
+                filhas_programa: list[tuple[str, str]] = [
+                    ("ufs_habilitadas", "programa_ufs"),
+                    ("programa_atende_a", "programa_atende_a"),
+                    ("categorias_despesa", "programa_categorias"),
+                    ("resultados_esperados", "programa_resultados"),
+                    ("indicadores_programa", "programa_indicadores"),
+                ]
+                dados_filhas: dict[str, list[dict[str, Any]]] = {}
+                for campo_arr, aba_filha in filhas_programa:
+                    pais, filhos = separar_array_aninhado(
+                        pais,
+                        campo_array=campo_arr,
+                        campos_fk=("id_programa",),
+                        extrair_filhos=(ep in gravar and EXTRAIR_ABAS_FILHAS.get(aba_filha, True)),
+                    )
+                    dados_filhas[aba_filha] = filhos
+
+                logger.info(
+                    "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
+                    ep,
+                    len(pais),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets, ABAS_PRINCIPAIS[ep], pais, PKS_ENDPOINTS[ep], pags, resumo_abas, falhas_escrita
+                    )
+                    for _, aba_filha in filhas_programa:
+                        if EXTRAIR_ABAS_FILHAS.get(aba_filha, True):
+                            _executar_etapa_escrita(
+                                sheets,
+                                aba_filha,
+                                dados_filhas[aba_filha],
+                                None,
+                                pags,
+                                resumo_abas,
+                                falhas_escrita,
+                                colunas_prioritarias=("id_programa",),
+                            )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 6. GET /meta-proposta
+    # -------------------------------------------------------------------------
+    ep = "meta-proposta"
+    meta_ok = False
+    if deve_executar(ep):
+        if not proposta_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /proposta falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_por_valores(ep, "id_proposta", ids_proposta)
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+
+                # Extrai etapas sempre para coletar id_etapa_proposta (necessário para item-proposta)
+                pais, filhos_etapas = separar_array_aninhado(
+                    dedup,
+                    campo_array="etapas_proposta",
+                    campos_fk=("id_meta_proposta", "id_proposta"),
+                    extrair_filhos=True,
+                )
+                ids_etapa_proposta = coletar_ids_unicos(filhos_etapas, "id_etapa_proposta")
+                meta_ok = True
+                logger.info(
+                    "/%s: %d meta(s), %d etapa(s), %d id_etapa_proposta únicos, %d página(s) (%.2fs).",
+                    ep,
+                    len(pais),
+                    len(filhos_etapas),
+                    len(ids_etapa_proposta),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets,
+                        ABAS_PRINCIPAIS[ep],
+                        pais,
+                        PKS_ENDPOINTS[ep],
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_proposta",),
+                    )
+                    if EXTRAIR_ABAS_FILHAS.get("etapa_proposta", True):
+                        _executar_etapa_escrita(
+                            sheets,
+                            "etapa_proposta",
+                            filhos_etapas,
+                            "id_etapa_proposta",
+                            pags,
+                            resumo_abas,
+                            falhas_escrita,
+                            colunas_prioritarias=("id_meta_proposta", "id_proposta"),
+                        )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 7. GET /item-proposta (filtra por id_etapa_proposta)
+    # -------------------------------------------------------------------------
+    ep = "item-proposta"
+    if deve_executar(ep):
+        if not meta_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /meta-proposta falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_por_valores(
+                    ep, "id_etapa_proposta", ids_etapa_proposta
+                )
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                normalizados = normalizar_objetos_embutidos(
+                    dedup, campos_dict=("classificacao_despesa",)
+                )
+                logger.info(
+                    "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
+                    ep,
+                    len(normalizados),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets,
+                        ABAS_PRINCIPAIS[ep],
+                        normalizados,
+                        PKS_ENDPOINTS[ep],
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_etapa_proposta",),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 8. GET /cronograma-desembolso
+    # -------------------------------------------------------------------------
+    ep = "cronograma-desembolso"
+    if deve_executar(ep):
+        if not proposta_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /proposta falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_por_valores(ep, "id_proposta", ids_proposta)
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                logger.info(
+                    "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
+                    ep,
+                    len(dedup),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets,
+                        ABAS_PRINCIPAIS[ep],
+                        dedup,
+                        PKS_ENDPOINTS[ep],
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_proposta",),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 9. GET /analise-proposta
+    # -------------------------------------------------------------------------
+    ep = "analise-proposta"
+    if deve_executar(ep):
+        if not proposta_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /proposta falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_por_valores(ep, "id_proposta", ids_proposta)
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                pais, filhos_tipos = separar_array_aninhado(
+                    dedup,
+                    campo_array="tipos_analise",
+                    campos_fk=("id_analise_proposta", "id_proposta"),
+                    extrair_filhos=(ep in gravar and EXTRAIR_ABAS_FILHAS.get("tipo_analise_proposta", True)),
+                )
+                logger.info(
+                    "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
+                    ep,
+                    len(pais),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets,
+                        ABAS_PRINCIPAIS[ep],
+                        pais,
+                        PKS_ENDPOINTS[ep],
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_proposta",),
+                    )
+                    if EXTRAIR_ABAS_FILHAS.get("tipo_analise_proposta", True):
+                        _executar_etapa_escrita(
+                            sheets,
+                            "tipo_analise_proposta",
+                            filhos_tipos,
+                            None,
+                            pags,
+                            resumo_abas,
+                            falhas_escrita,
+                            colunas_prioritarias=("id_analise_proposta", "id_proposta"),
+                        )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 10. GET /proposta-resultado-indicador
+    # -------------------------------------------------------------------------
+    ep = "proposta-resultado-indicador"
+    if deve_executar(ep):
+        if not proposta_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /proposta falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_por_valores(ep, "id_proposta", ids_proposta)
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                logger.info(
+                    "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
+                    ep,
+                    len(dedup),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets,
+                        ABAS_PRINCIPAIS[ep],
+                        dedup,
+                        PKS_ENDPOINTS[ep],
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_proposta",),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 11. GET /distribuicao-recurso-proposta
+    # -------------------------------------------------------------------------
+    ep = "distribuicao-recurso-proposta"
+    if deve_executar(ep):
+        if not proposta_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /proposta falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        elif CONSULTAR_DISTRIBUICAO_POR_BENEFICIARIO and deve_executar("beneficiario_emenda_parlamentar") and not beneficiario_ok:
+            _marcar_dependencia_falhou(
+                ep,
+                "Dependência opcional /beneficiario_emenda_parlamentar falhou; aba preservada.",
+                falhas_endpoints,
+                resumo_abas,
+                gravar,
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_por_valores(ep, "id_proposta", ids_proposta)
+                if CONSULTAR_DISTRIBUICAO_POR_BENEFICIARIO and ids_beneficiario:
+                    brutos_ben, pags_ben = api.coletar_por_valores(
+                        ep, "id_beneficiario_emenda_parlamentar", ids_beneficiario
+                    )
+                    brutos.extend(brutos_ben)
+                    pags += pags_ben
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                logger.info(
+                    "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
+                    ep,
+                    len(dedup),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets,
+                        ABAS_PRINCIPAIS[ep],
+                        dedup,
+                        PKS_ENDPOINTS[ep],
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_proposta", "id_beneficiario_emenda_parlamentar"),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 12. GET /parceria
+    # -------------------------------------------------------------------------
+    ep = "parceria"
+    parceria_ok = False
+    if deve_executar(ep):
+        if not proposta_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /proposta falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_por_valores(ep, "id_proposta", ids_proposta)
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                ids_parceria = coletar_ids_unicos(dedup, "id_parceria")
+
+                pais, filhos_pub = separar_array_aninhado(
+                    dedup,
+                    campo_array="publicacoes_parceria",
+                    campos_fk=("id_parceria", "id_proposta"),
+                    extrair_filhos=(ep in gravar and EXTRAIR_ABAS_FILHAS.get("publicacao_parceria", True)),
+                )
+                parceria_ok = True
+                logger.info(
+                    "/%s: %d parceria(s), %d página(s) (%.2fs).",
+                    ep,
+                    len(pais),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets,
+                        ABAS_PRINCIPAIS[ep],
+                        pais,
+                        PKS_ENDPOINTS[ep],
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_proposta",),
+                    )
+                    if EXTRAIR_ABAS_FILHAS.get("publicacao_parceria", True):
+                        _executar_etapa_escrita(
+                            sheets,
+                            "publicacao_parceria",
+                            filhos_pub,
+                            None,
+                            pags,
+                            resumo_abas,
+                            falhas_escrita,
+                            colunas_prioritarias=("id_parceria", "id_proposta"),
+                        )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 13. GET /empenho-parceria
+    # -------------------------------------------------------------------------
+    ep = "empenho-parceria"
+    if deve_executar(ep):
+        if not parceria_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /parceria falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_por_valores(ep, "id_parceria", ids_parceria)
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                logger.info(
+                    "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
+                    ep,
+                    len(dedup),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets,
+                        ABAS_PRINCIPAIS[ep],
+                        dedup,
+                        PKS_ENDPOINTS[ep],
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_parceria",),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 14. GET /documento-habil
+    # -------------------------------------------------------------------------
+    ep = "documento-habil"
+    dh_ok = False
+    if deve_executar(ep):
+        if not parceria_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /parceria falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_por_valores(ep, "id_parceria", ids_parceria)
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                ids_documento_habil = coletar_ids_unicos(dedup, "id_documento_habil")
+                dh_ok = True
+                logger.info(
+                    "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
+                    ep,
+                    len(dedup),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets,
+                        ABAS_PRINCIPAIS[ep],
+                        dedup,
+                        PKS_ENDPOINTS[ep],
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_parceria",),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 15. GET /ordem-pagamento (filtra por id_documento_habil)
+    # -------------------------------------------------------------------------
+    ep = "ordem-pagamento"
+    if deve_executar(ep):
+        if not dh_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /documento-habil falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_por_valores(
+                    ep, "id_documento_habil", ids_documento_habil
+                )
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                logger.info(
+                    "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
+                    ep,
+                    len(dedup),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets,
+                        ABAS_PRINCIPAIS[ep],
+                        dedup,
+                        PKS_ENDPOINTS[ep],
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_documento_habil",),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 16. GET /parceria-conta
+    # -------------------------------------------------------------------------
+    ep = "parceria-conta"
+    conta_ok = False
+    if deve_executar(ep):
+        if not parceria_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /parceria falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_por_valores(ep, "id_parceria", ids_parceria)
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                ids_parceria_conta = coletar_ids_unicos(dedup, "id_parceria_conta")
+                ids_conta_gf = coletar_ids_unicos(dedup, "id_conta_gf")
+
+                pais, filhos_class = separar_array_aninhado(
+                    dedup,
+                    campo_array="classificacoes_ingresso",
+                    campos_fk=("id_parceria_conta", "id_parceria"),
+                    extrair_filhos=(ep in gravar and EXTRAIR_ABAS_FILHAS.get("classificacao_ingresso", True)),
+                )
+                conta_ok = True
+                logger.info(
+                    "/%s: %d conta(s), %d id_conta_gf não nulos, %d página(s) (%.2fs).",
+                    ep,
+                    len(pais),
+                    len(ids_conta_gf),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets,
+                        ABAS_PRINCIPAIS[ep],
+                        pais,
+                        PKS_ENDPOINTS[ep],
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_parceria", "id_conta_gf"),
+                    )
+                    if EXTRAIR_ABAS_FILHAS.get("classificacao_ingresso", True):
+                        _executar_etapa_escrita(
+                            sheets,
+                            "classificacao_ingresso",
+                            filhos_class,
+                            None,
+                            pags,
+                            resumo_abas,
+                            falhas_escrita,
+                            colunas_prioritarias=("id_parceria_conta", "id_parceria"),
+                        )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 17. GET /extrato-bancario (filtra por id_parceria_conta)
+    # -------------------------------------------------------------------------
+    ep = "extrato-bancario"
+    if deve_executar(ep):
+        if not conta_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /parceria-conta falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_por_valores(
+                    ep, "id_parceria_conta", ids_parceria_conta
+                )
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                logger.info(
+                    "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
+                    ep,
+                    len(dedup),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets,
+                        ABAS_PRINCIPAIS[ep],
+                        dedup,
+                        PKS_ENDPOINTS[ep],
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_parceria_conta",),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 18. GET /opp (filtra por id_conta_gf)
+    # -------------------------------------------------------------------------
+    ep = "opp"
+    if deve_executar(ep):
+        if not conta_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /parceria-conta falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_por_valores(ep, "id_conta_gf", ids_conta_gf)
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                logger.info(
+                    "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
+                    ep,
+                    len(dedup),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets,
+                        ABAS_PRINCIPAIS[ep],
+                        dedup,
+                        PKS_ENDPOINTS[ep],
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_conta_gf",),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 19. GET /historico-parceria (lotes de id_parceria separados por vírgula)
+    # -------------------------------------------------------------------------
+    ep = "historico-parceria"
+    hist_parceria_ok = False
+    if deve_executar(ep):
+        if not parceria_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /parceria falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_em_lotes(ep, "id_parceria", ids_parceria)
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                ids_historico_parceria = coletar_ids_unicos(dedup, "id_historico_parceria")
+                hist_parceria_ok = True
+                logger.info(
+                    "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
+                    ep,
+                    len(dedup),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets,
+                        ABAS_PRINCIPAIS[ep],
+                        dedup,
+                        PKS_ENDPOINTS[ep],
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_parceria",),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 20. GET /historico-proposta (lotes de id_historico_parceria por vírgula)
+    # -------------------------------------------------------------------------
+    ep = "historico-proposta"
+    if deve_executar(ep):
+        if not hist_parceria_ok:
+            _marcar_dependencia_falhou(
+                ep, "Dependência /historico-parceria falhou.", falhas_endpoints, resumo_abas, gravar
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                brutos, pags = api.coletar_em_lotes(
+                    ep, "id_historico_parceria", ids_historico_parceria
+                )
+                dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                logger.info(
+                    "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
+                    ep,
+                    len(dedup),
+                    pags,
+                    time.monotonic() - t0,
+                )
+                if ep in gravar:
+                    _executar_etapa_escrita(
+                        sheets,
+                        ABAS_PRINCIPAIS[ep],
+                        dedup,
+                        PKS_ENDPOINTS[ep],
+                        pags,
+                        resumo_abas,
+                        falhas_escrita,
+                        colunas_prioritarias=("id_historico_parceria",),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # ATUALIZAÇÃO DA ABA _controle E EXIT CODE
+    # -------------------------------------------------------------------------
+    duracao = time.monotonic() - inicio_total
+    obrigatorios_com_falha = [
+        ep
+        for ep in ENDPOINTS_OBRIGATORIOS
+        if (ep in gravar or ep in somente_memoria) and ep in falhas_endpoints
+    ]
+    todas_falhas = [f"{k}: {v}" for k, v in {**falhas_endpoints, **falhas_escrita}.items()]
+
+    if obrigatorios_com_falha:
+        status_geral = "FALHA"
+    elif todas_falhas:
+        status_geral = "SUCESSO_PARCIAL"
+    else:
+        status_geral = "SUCESSO"
+
+    linhas_resumo = [
+        [aba, info["status"], info["linhas"], info["paginas"], info["detalhe"]]
+        for aba, info in resumo_abas.items()
+    ]
+
+    data_gravar = (
+        data_api
+        if status_geral == "SUCESSO" and data_api
+        else controle_anterior.get("data_ultima_atualizacao_api", "")
+    )
+    ultima_sync = (
+        agora_utc_iso()
+        if status_geral in {"SUCESSO", "SUCESSO_PARCIAL"}
+        else controle_anterior.get("ultima_sincronizacao_em", "")
+    )
+
+    sheets.escrever_controle(
+        metadados={
+            "data_ultima_atualizacao_api": data_gravar,
+            "ultima_verificacao_em": agora_verificacao,
+            "ultima_sincronizacao_em": ultima_sync,
+            "cnpj_filtrado": config.cnpj_ente_recebedor,
+            "status_geral": status_geral,
+            "duracao_segundos": f"{duracao:.2f}",
+            "resumo_erros": " | ".join(todas_falhas)[:4000],
+        },
+        resumo_abas=linhas_resumo,
+    )
+
+    logger.info(
+        "Execução finalizada | status=%s | duracao=%.2fs | erros=%d | obrigatorios_com_falha=%s",
+        status_geral,
+        duracao,
+        len(todas_falhas),
+        obrigatorios_com_falha,
+    )
+    return 1 if obrigatorios_com_falha else 0
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        stream=sys.stdout,
+    )
+    try:
+        config = carregar_config()
+    except ValueError as exc:
+        logger.error("Erro de configuração: %s", exc)
+        sys.exit(2)
+
+    exit_code = executar_sincronizacao(config)
+    sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    main()
