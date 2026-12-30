@@ -7,6 +7,7 @@ Base URL: https://api-publica.transferegov.gestao.gov.br/parcerias
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -16,15 +17,32 @@ import re
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Iterable
+from urllib.parse import quote
 
 import gspread
 import pandas as pd
 import requests
 from google.oauth2.service_account import Credentials
 from gspread.exceptions import APIError
+
+try:
+    from zoneinfo import ZoneInfo
+
+    FUSO_BR = ZoneInfo("America/Sao_Paulo")
+except Exception:
+    FUSO_BR = timezone(timedelta(hours=-3))
+
+COLUNA_ATUALIZACAO = "ultima_atualizacao_efetiva"
+URL_DETALHAMENTO_PARCERIA = (
+    "https://parcerias.transferegov.sistema.gov.br/"
+    "ep-atos-prep-web/atos-prep/proposta/detalhamento/"
+)
+_NUM_RE = re.compile(
+    r"^(?:R\$\s*)?-?(?:\d+|\d{1,3}(?:\.\d{3})+)(?:,\d+)?$|^-?\d+(?:\.\d+)?$"
+)
 
 # =============================================================================
 # CONFIGURAÇÃO SELETIVA DOS 20 ENDPOINTS SUPORTADOS
@@ -133,39 +151,44 @@ GERAR_ABA_CONSOLIDADO: bool = True
 ABA_CONSOLIDADO = "consolidado"
 
 COLUNAS_PRIORITARIAS_CONSOLIDADO: tuple[str, ...] = (
+    # Ordem prioritária de consulta rápida
+    "ultima_atualizacao_efetiva",
+    "nm_parlamentar_proposta",
+    "tx_conta",
+    "nm_banco",
+    "nr_emenda_proposta",
+    "vl_saldo_conta_investimento_total",
+    "dt_referencia_saldo_investimento_max",
+    "id_proposta",
+    "nm_programa",
+    "ds_objeto",
+    "cd_parceria",
+    "in_situacao_parceria",
     # Identificação (programa -> proposta -> parceria)
     "id_programa",
     "cd_programa",
-    "nm_programa",
     "ano_programa",
     "tp_instrumento",
     "sg_ente_repassador",
     "situacao_proposta",
     "cnpj_ente_recebedor",
     "nm_ente_recebedor",
-    "ds_objeto",
     "dt_proposta",
     "vl_total_planejamento_gastos",
     "nr_vlr_total",
     "qtd_parcerias",
     "id_parceria",
-    "cd_parceria",
     "nu_externo",
-    "in_situacao_parceria",
     "cd_processo_sei",
     "dh_assinatura",
     "in_situacao_autorizacao_execucao",
     # Contas e saldos
     "qtd_contas",
-    "nm_banco",
     "nm_agencia",
     "tx_numero",
-    "tx_conta",
     "tp_conta",
     "vl_saldo_conta_corrente_total",
     "dt_referencia_saldo_conta_corrente_max",
-    "vl_saldo_conta_investimento_total",
-    "dt_referencia_saldo_investimento_max",
     # Extrato e ingressos
     "qtd_lancamentos_extrato",
     "dt_movimento_extrato_max",
@@ -177,8 +200,6 @@ COLUNAS_PRIORITARIAS_CONSOLIDADO: tuple[str, ...] = (
     "vl_captado_aprovado_total",
     "vl_aguardando_analise_total",
     # Emendas parlamentares (proposta + programa filtrado por CNPJ)
-    "nr_emenda_proposta",
-    "nm_parlamentar_proposta",
     "in_tipo_emenda_parlamentar_proposta",
     "in_tipo_gnd",
     "in_tipo_distribuicao",
@@ -1051,6 +1072,101 @@ class TransferegovClient:
 # =============================================================================
 # CLIENTE GOOGLE SHEETS COM RETRY E ATUALIZAÇÃO SEGURA
 # =============================================================================
+def _norm_hash(valor: Any, coluna: str) -> str:
+    if valor is None:
+        return ""
+    if isinstance(valor, bool):
+        return "true" if valor else "false"
+    texto = str(valor).strip().lstrip("'")
+    if not texto:
+        return ""
+    if eh_coluna_texto(coluna):
+        return texto
+    tl = texto.lower()
+    if tl in {"true", "verdadeiro"}:
+        return "true"
+    if tl in {"false", "falso"}:
+        return "false"
+    if isinstance(valor, (int, float, Decimal)) or _NUM_RE.fullmatch(texto):
+        dec = _para_decimal_seguro(valor)
+        if dec is not None:
+            if dec == 0:
+                return "0"
+            norm = format(dec.normalize(), "f")
+            return norm.rstrip("0").rstrip(".") if "." in norm else norm
+    return texto
+
+
+def _hash_linha(registro: dict[str, str], ignorar: set[str]) -> str:
+    payload = {k: v for k, v in registro.items() if k not in ignorar}
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def adicionar_coluna_ultima_atualizacao(
+    headers_novos: list[str],
+    linhas_novas: list[list[Any]],
+    valores_anteriores: list[list[Any]],
+    colunas_chave: tuple[str, ...],
+    nome_coluna: str = COLUNA_ATUALIZACAO,
+    agora: str | None = None,
+) -> tuple[list[str], list[list[Any]], bool]:
+    if agora is None:
+        agora = datetime.now(FUSO_BR).strftime("%Y-%m-%d %H:%M")
+
+    headers_base = [str(h).strip() for h in headers_novos if str(h).strip() != nome_coluna]
+    idxs_uteis = [i for i, h in enumerate(headers_novos) if str(h).strip() != nome_coluna]
+    ignorar = {nome_coluna}
+
+    estado_anterior: dict[tuple[str, ...], tuple[str, str]] = {}
+    cabecalho_ant_igual = False
+    if valores_anteriores:
+        h_ant = [str(h).strip() for h in valores_anteriores[0]]
+        cabecalho_ant_igual = h_ant == [nome_coluna] + headers_base
+        idx_data_ant = h_ant.index(nome_coluna) if nome_coluna in h_ant else -1
+        for row in valores_anteriores[1:]:
+            reg_ant = {
+                h_ant[i]: _norm_hash(row[i] if i < len(row) else "", h_ant[i])
+                for i in range(len(h_ant))
+            }
+            chave = tuple(reg_ant.get(c, "") for c in colunas_chave)
+            if any(chave):
+                data_ant = (
+                    str(row[idx_data_ant]).strip()
+                    if 0 <= idx_data_ant < len(row)
+                    else ""
+                )
+                estado_anterior[chave] = (_hash_linha(reg_ant, ignorar), data_ant)
+
+    headers_finais = [nome_coluna] + headers_base
+    linhas_finais: list[list[Any]] = []
+    houve_mudanca = not cabecalho_ant_igual
+    chaves_novas: set[tuple[str, ...]] = set()
+
+    for linha in linhas_novas:
+        linha_base = [linha[i] if i < len(linha) else "" for i in idxs_uteis]
+        reg_novo = {
+            headers_base[i]: _norm_hash(linha_base[i], headers_base[i])
+            for i in range(len(headers_base))
+        }
+        chave = tuple(reg_novo.get(c, "") for c in colunas_chave)
+        chaves_novas.add(chave)
+
+        hash_novo = _hash_linha(reg_novo, ignorar)
+        anterior = estado_anterior.get(chave)
+        if anterior and anterior[0] == hash_novo and anterior[1]:
+            data_linha = anterior[1]
+        else:
+            data_linha = agora
+            houve_mudanca = True
+        linhas_finais.append([data_linha] + linha_base)
+
+    if set(estado_anterior.keys()) != chaves_novas:
+        houve_mudanca = True
+
+    return headers_finais, linhas_finais, houve_mudanca
+
+
 def _extrair_status_api_error(exc: APIError) -> int | None:
     response = getattr(exc, "response", None)
     status = getattr(response, "status_code", None)
@@ -1180,12 +1296,96 @@ class SheetsWriter:
                 ),
             )
 
+    def aplicar_links_contas(
+        self,
+        ws: gspread.Worksheet,
+        headers: list[str],
+        linhas: list[list[Any]],
+        coluna_conta: str = "tx_conta",
+        coluna_id: str = "id_parceria",
+        chunk_size: int = 500,
+    ) -> None:
+        headers_lower = {str(h).strip().lower(): i for i, h in enumerate(headers)}
+        idx_conta = headers_lower.get(coluna_conta.strip().lower())
+        idx_id = headers_lower.get(coluna_id.strip().lower())
+        if idx_conta is None or idx_id is None:
+            return
+
+        # ws.clear() apaga apenas valores, nao links; limpa a coluna inteira antes
+        reqs: list[dict[str, Any]] = [
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": ws.id,
+                        "startRowIndex": 1,
+                        "startColumnIndex": idx_conta,
+                        "endColumnIndex": idx_conta + 1,
+                    },
+                    "cell": {},
+                    "fields": "userEnteredFormat.textFormat.link",
+                }
+            }
+        ]
+        for inicio in range(0, len(linhas), chunk_size):
+            bloco = linhas[inicio : inicio + chunk_size]
+            rows_payload = []
+            for linha in bloco:
+                conta = (
+                    ""
+                    if idx_conta >= len(linha) or linha[idx_conta] is None
+                    else str(linha[idx_conta]).strip()
+                )
+                raw_id = (
+                    ""
+                    if idx_id >= len(linha) or linha[idx_id] is None
+                    else str(linha[idx_id]).strip().lstrip("'")
+                )
+                ids = [
+                    p.strip()
+                    for p in raw_id.split("|")
+                    if p.strip() and p.strip().lower() not in {"none", "nan", "null"}
+                ]
+                if conta and len(ids) == 1:
+                    id_unico = (
+                        ids[0][:-2]
+                        if ids[0].endswith(".0") and ids[0][:-2].isdigit()
+                        else ids[0]
+                    )
+                    url = f"{URL_DETALHAMENTO_PARCERIA}{quote(id_unico, safe='-_')}"
+                    rows_payload.append(
+                        {"values": [{"userEnteredFormat": {"textFormat": {"link": {"uri": url}}}}]}
+                    )
+                else:
+                    rows_payload.append({"values": [{}]})
+            reqs.append(
+                {
+                    "updateCells": {
+                        "range": {
+                            "sheetId": ws.id,
+                            "startRowIndex": 1 + inicio,
+                            "endRowIndex": 1 + inicio + len(bloco),
+                            "startColumnIndex": idx_conta,
+                            "endColumnIndex": idx_conta + 1,
+                        },
+                        "rows": rows_payload,
+                        "fields": "userEnteredFormat.textFormat.link",
+                    }
+                }
+            )
+        self._com_retry(
+            f"aplicar_links:{ws.title}",
+            lambda: self.spreadsheet.batch_update({"requests": reqs}),
+        )
+
     def escrever_tabela(
         self,
         nome_aba: str,
         registros: list[dict[str, Any]],
         pk: str | None = None,
         colunas_prioritarias: tuple[str, ...] = (),
+        colunas_chave_atualizacao: tuple[str, ...] | None = None,
+        coluna_link_conta: str | None = None,
+        coluna_id_link: str = "id_parceria",
     ) -> int:
         """Escreve uma aba com cabeçalho simples na linha 1 e dados a partir da linha 2."""
         cabecalho_existente: list[str] | None = None
@@ -1217,6 +1417,23 @@ class SheetsWriter:
             logger.info("Aba '%s': 0 registros e sem cabeçalho prévio; aba não alterada.", nome_aba)
             return 0
 
+        if colunas_chave_atualizacao and len(matriz) > 1:
+            valores_ant: list[list[Any]] = []
+            if nome_aba in self._abas:
+                valores_ant = self._com_retry(
+                    f"ler_aba:{nome_aba}", self._abas[nome_aba].get_all_values
+                )
+            headers_finais, linhas_finais, houve_mudanca = adicionar_coluna_ultima_atualizacao(
+                headers_novos=matriz[0],
+                linhas_novas=matriz[1:],
+                valores_anteriores=valores_ant,
+                colunas_chave=colunas_chave_atualizacao,
+            )
+            matriz = [headers_finais] + linhas_finais
+            if not houve_mudanca:
+                logger.info("Aba '%s' sem alterações de conteúdo; preservada.", nome_aba)
+                return len(linhas_finais)
+
         total_linhas = len(matriz)
         total_colunas = max(len(r) for r in matriz)
         ws = self._obter_ou_criar_aba(nome_aba, total_linhas, total_colunas)
@@ -1236,6 +1453,15 @@ class SheetsWriter:
             )
             if inicio + SHEETS_CHUNK_ROWS < total_linhas:
                 self.sleep_fn(self.write_delay)
+
+        if coluna_link_conta and len(matriz) > 1:
+            self.aplicar_links_contas(
+                ws=ws,
+                headers=matriz[0],
+                linhas=matriz[1:],
+                coluna_conta=coluna_link_conta,
+                coluna_id=coluna_id_link,
+            )
 
         self.sleep_fn(self.write_delay)
         return max(0, total_linhas - 1)
@@ -1806,6 +2032,9 @@ def _executar_etapa_escrita(
     resumo_abas: dict[str, dict[str, Any]],
     falhas_escrita: dict[str, str],
     colunas_prioritarias: tuple[str, ...] = (),
+    colunas_chave_atualizacao: tuple[str, ...] | None = None,
+    coluna_link_conta: str | None = None,
+    coluna_id_link: str = "id_parceria",
 ) -> None:
     try:
         linhas_gravadas = writer.escrever_tabela(
@@ -1813,6 +2042,9 @@ def _executar_etapa_escrita(
             registros=registros,
             pk=pk,
             colunas_prioritarias=colunas_prioritarias,
+            colunas_chave_atualizacao=colunas_chave_atualizacao,
+            coluna_link_conta=coluna_link_conta,
+            coluna_id_link=coluna_id_link,
         )
         _registrar_status(resumo_abas, nome_aba, "OK", linhas=linhas_gravadas, paginas=paginas)
         logger.info("Aba '%s' atualizada: %d linha(s).", nome_aba, linhas_gravadas)
@@ -2650,6 +2882,8 @@ def executar_sincronizacao(
                         resumo_abas,
                         falhas_escrita,
                         colunas_prioritarias=("id_parceria", "id_conta_gf"),
+                        colunas_chave_atualizacao=("id_parceria_conta",),
+                        coluna_link_conta="tx_conta",
                     )
                     if EXTRAIR_ABAS_FILHAS.get("classificacao_ingresso", True):
                         _executar_etapa_escrita(
@@ -2855,11 +3089,13 @@ def executar_sincronizacao(
                     sheets,
                     ABA_CONSOLIDADO,
                     linhas_consolidado,
-                    pk="id_proposta",
+                    pk=None,
                     paginas=0,
                     resumo_abas=resumo_abas,
                     falhas_escrita=falhas_escrita,
                     colunas_prioritarias=COLUNAS_PRIORITARIAS_CONSOLIDADO,
+                    colunas_chave_atualizacao=("id_proposta",),
+                    coluna_link_conta="tx_conta",
                 )
                 logger.info(
                     "Aba '%s' construída: %d proposta(s) (%.2fs).",
