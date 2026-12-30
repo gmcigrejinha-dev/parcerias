@@ -17,7 +17,7 @@ import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Iterable
 
 import gspread
@@ -127,6 +127,107 @@ MAX_CELL_CHARS = 49_000  # limite do Google Sheets é 50.000 caracteres/célula
 
 GOOGLE_SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 ABA_CONTROLE = "_controle"
+
+# Aba consolidada (1 linha por proposta, LEFT JOIN com parceria e agregações 1:N)
+GERAR_ABA_CONSOLIDADO: bool = True
+ABA_CONSOLIDADO = "consolidado"
+
+COLUNAS_PRIORITARIAS_CONSOLIDADO: tuple[str, ...] = (
+    # Identificação (programa -> proposta -> parceria)
+    "id_programa",
+    "cd_programa",
+    "nm_programa",
+    "ano_programa",
+    "tp_instrumento",
+    "sg_ente_repassador",
+    "situacao_proposta",
+    "cnpj_ente_recebedor",
+    "nm_ente_recebedor",
+    "ds_objeto",
+    "dt_proposta",
+    "vl_total_planejamento_gastos",
+    "nr_vlr_total",
+    "qtd_parcerias",
+    "id_parceria",
+    "cd_parceria",
+    "nu_externo",
+    "in_situacao_parceria",
+    "cd_processo_sei",
+    "dh_assinatura",
+    "in_situacao_autorizacao_execucao",
+    # Contas e saldos
+    "qtd_contas",
+    "nm_banco",
+    "nm_agencia",
+    "tx_numero",
+    "tx_conta",
+    "tp_conta",
+    "vl_saldo_conta_corrente_total",
+    "dt_referencia_saldo_conta_corrente_max",
+    "vl_saldo_conta_investimento_total",
+    "dt_referencia_saldo_investimento_max",
+    # Extrato e ingressos
+    "qtd_lancamentos_extrato",
+    "dt_movimento_extrato_max",
+    "vl_extrato_credito",
+    "vl_extrato_debito",
+    "vl_extrato_por_transacao",
+    "vl_classificado_total",
+    "vl_nao_classificado_total",
+    "vl_captado_aprovado_total",
+    "vl_aguardando_analise_total",
+    # Emendas parlamentares (proposta + programa filtrado por CNPJ)
+    "nr_emenda_proposta",
+    "nm_parlamentar_proposta",
+    "in_tipo_emenda_parlamentar_proposta",
+    "in_tipo_gnd",
+    "in_tipo_distribuicao",
+    "vl_emenda_proposta_total",
+    "vl_emenda_prog_gnd3_total",
+    "vl_emenda_prog_gnd4_total",
+    "vl_emenda_prog_total",
+    "nm_solicitante_emenda",
+    "tp_solicitante_emenda",
+    # Categorias e classificação de despesa
+    "categoria_despesa_proposta",
+    "subcategoria_despesa_proposta",
+    "categoria_despesa_programa",
+    "subcategoria_despesa_programa",
+    "in_categoria_despesa",
+    "nm_classificacao_despesa_1",
+    "nm_classificacao_despesa_2",
+    "nm_classificacao_despesa_path",
+    "qtd_itens_proposta",
+    "vl_total_itens_proposta",
+    # Execução financeira (empenho / DH / OP / OPP)
+    "qtd_empenhos",
+    "nr_empenho",
+    "numero_nota_empenho_gerada",
+    "in_situacao_siafi",
+    "autor_emenda",
+    "vl_empenho_total",
+    "vl_operacao_empenho_total",
+    "qtd_documentos_habeis",
+    "nr_documento_habil",
+    "vl_documento_habil_total",
+    "qtd_ordens_pagamento",
+    "nr_ordem_pagamento",
+    "nr_ordem_bancaria",
+    "vl_ordem_pagamento_total",
+    "dt_emissao_ordem_bancaria_max",
+    "qtd_opps",
+    # Publicação, cronograma, análise e indicadores
+    "dt_publicacao_max",
+    "ds_numero_dou",
+    "ds_url_documento_publicado",
+    "vl_cronograma_total",
+    "vl_cronograma_por_origem",
+    "dh_ultima_analise",
+    "in_fase_ultima_analise",
+    "in_resultado_ultima_analise",
+    "tp_ultima_analise",
+    "qtd_resultados_indicadores",
+)
 
 # Mapeamento endpoint -> nome da aba principal
 ABAS_PRINCIPAIS: dict[str, str] = {
@@ -1193,6 +1294,453 @@ def conectar_sheets(config: Config) -> SheetsWriter:
 
 
 # =============================================================================
+# CONSOLIDAÇÃO EM MEMÓRIA (1 LINHA POR PROPOSTA)
+# =============================================================================
+def _chave_join(valor: Any) -> str:
+    if valor is None or isinstance(valor, bool):
+        return ""
+    try:
+        if pd.isna(valor):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return _id_como_texto(valor)
+
+
+def _normalizar_cnpj_join(valor: Any) -> str:
+    texto = _chave_join(valor)
+    if not texto:
+        return ""
+    digitos = re.sub(r"\D", "", texto)
+    if not digitos:
+        return ""
+    return digitos.zfill(14) if len(digitos) <= 14 else digitos
+
+
+def _texto_limpo(valor: Any) -> str:
+    if valor is None or isinstance(valor, bool):
+        return ""
+    try:
+        if pd.isna(valor):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    if isinstance(valor, float) and valor.is_integer():
+        return str(int(valor))
+    if isinstance(valor, (list, dict)):
+        return json.dumps(valor, ensure_ascii=False)
+    return str(valor).strip()
+
+
+def _juntar_unicos(
+    registros: Iterable[dict[str, Any]],
+    *campos: str,
+    separador: str = " | ",
+) -> str:
+    vistos: dict[str, None] = {}
+    for reg in registros:
+        for campo in campos:
+            texto = _texto_limpo(reg.get(campo))
+            if texto:
+                vistos[texto] = None
+                break
+    return separador.join(vistos.keys())
+
+
+def _juntar_valores_unicos(valores: Iterable[str], separador: str = " | ") -> str:
+    vistos: dict[str, None] = {}
+    for v in valores:
+        texto = _texto_limpo(v)
+        if texto:
+            vistos[texto] = None
+    return separador.join(vistos.keys())
+
+
+def _para_decimal_seguro(valor: Any) -> Decimal | None:
+    if valor is None or isinstance(valor, bool):
+        return None
+    try:
+        if pd.isna(valor):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(valor, Decimal):
+        return valor if valor.is_finite() else None
+    if isinstance(valor, int):
+        return Decimal(valor)
+    if isinstance(valor, float):
+        if math.isnan(valor) or math.isinf(valor):
+            return None
+        return Decimal(str(valor))
+    texto = str(valor).strip()
+    if not texto:
+        return None
+    texto = texto.replace("R$", "").replace(" ", "")
+    if "," in texto and "." in texto:
+        if texto.rfind(",") > texto.rfind("."):
+            texto = texto.replace(".", "").replace(",", ".")
+        else:
+            texto = texto.replace(",", "")
+    elif "," in texto:
+        texto = texto.replace(",", ".")
+    try:
+        dec = Decimal(texto)
+    except InvalidOperation:
+        return None
+    return dec if dec.is_finite() else None
+
+
+def _somar_campo(registros: Iterable[dict[str, Any]], campo: str) -> float | str:
+    total = Decimal("0")
+    encontrou = False
+    for reg in registros:
+        num = _para_decimal_seguro(reg.get(campo))
+        if num is not None:
+            total += num
+            encontrou = True
+    return round(float(total), 2) if encontrou else ""
+
+
+def _chave_ordenacao_data(texto: str) -> tuple[int, str]:
+    bruto = texto.strip()
+    if not bruto:
+        return (0, "")
+    try:
+        dt = datetime.fromisoformat(bruto.replace("Z", "+00:00"))
+        return (1, dt.replace(tzinfo=None).isoformat())
+    except ValueError:
+        pass
+    for fmt in ("%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y"):
+        try:
+            dt = datetime.strptime(bruto, fmt)
+            return (1, dt.isoformat())
+        except ValueError:
+            continue
+    return (0, bruto)
+
+
+def _max_data(registros: Iterable[dict[str, Any]], campo: str) -> str:
+    melhor_texto = ""
+    melhor_chave = (-1, "")
+    for reg in registros:
+        texto = _texto_limpo(reg.get(campo))
+        if not texto:
+            continue
+        chave = _chave_ordenacao_data(texto)
+        if chave > melhor_chave:
+            melhor_chave = chave
+            melhor_texto = texto
+    return melhor_texto
+
+
+def _indexar_por_chave(
+    registros: Iterable[dict[str, Any]],
+    *campos_chave: str,
+) -> dict[str, list[dict[str, Any]]]:
+    indice: dict[str, list[dict[str, Any]]] = {}
+    for reg in registros:
+        chave = ""
+        for campo in campos_chave:
+            chave = _chave_join(reg.get(campo))
+            if chave:
+                break
+        if chave:
+            indice.setdefault(chave, []).append(reg)
+    return indice
+
+
+def _coletar_por_chaves(
+    indice: dict[str, list[dict[str, Any]]],
+    chaves: Iterable[str],
+) -> list[dict[str, Any]]:
+    saida: list[dict[str, Any]] = []
+    vistas: set[str] = set()
+    for ch in chaves:
+        if not ch or ch in vistas:
+            continue
+        vistas.add(ch)
+        saida.extend(indice.get(ch, ()))
+    return saida
+
+
+def _resumir_extrato(extratos: list[dict[str, Any]]) -> tuple[float | str, float | str, str]:
+    credito = Decimal("0")
+    debito = Decimal("0")
+    tem_credito = False
+    tem_debito = False
+    por_tipo: dict[str, Decimal] = {}
+
+    for reg in extratos:
+        valor = _para_decimal_seguro(reg.get("vl_lancamento_extrato_bancario"))
+        if valor is None:
+            continue
+        tipo_raw = _texto_limpo(reg.get("in_transacao"))
+        rotulo = tipo_raw if tipo_raw else "(sem tipo)"
+        por_tipo[rotulo] = por_tipo.get(rotulo, Decimal("0")) + valor
+
+        tipo_norm = tipo_raw.lower()
+        if tipo_norm in {"c", "cr", "credito", "crédito"} or "credit" in tipo_norm or "crédit" in tipo_norm:
+            credito += valor
+            tem_credito = True
+        elif tipo_norm in {"d", "db", "debito", "débito"} or "debit" in tipo_norm or "débit" in tipo_norm:
+            debito += valor
+            tem_debito = True
+
+    resumo_tipos = " | ".join(f"{k}: {por_tipo[k]:.2f}" for k in sorted(por_tipo.keys()))
+    return (
+        round(float(credito), 2) if tem_credito else "",
+        round(float(debito), 2) if tem_debito else "",
+        resumo_tipos,
+    )
+
+
+def _resumir_cronograma(cronogramas: list[dict[str, Any]]) -> tuple[float | str, str]:
+    total = Decimal("0")
+    encontrou = False
+    por_origem: dict[str, Decimal] = {}
+
+    for reg in cronogramas:
+        valor = _para_decimal_seguro(reg.get("vl_cronograma_desembolso"))
+        if valor is None:
+            continue
+        total += valor
+        encontrou = True
+        origem = _texto_limpo(reg.get("origem_recurso")) or "(sem origem)"
+        por_origem[origem] = por_origem.get(origem, Decimal("0")) + valor
+
+    resumo = " | ".join(f"{k}: {por_origem[k]:.2f}" for k in sorted(por_origem.keys()))
+    return (round(float(total), 2) if encontrou else "", resumo)
+
+
+def construir_consolidado(dados: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Consolida os dados já coletados em memória (1 linha por proposta, sem novas chamadas à API)."""
+    propostas = dados.get("proposta", [])
+    if not propostas:
+        return []
+
+    programas_por_id = _indexar_por_chave(dados.get("programa", []), "id_programa")
+    parcerias_por_proposta = _indexar_por_chave(dados.get("parceria", []), "id_proposta")
+    contas_por_parceria = _indexar_por_chave(dados.get("parceria_conta", []), "id_parceria")
+    extratos_por_conta = _indexar_por_chave(dados.get("extrato_bancario", []), "id_parceria_conta")
+    class_por_conta = _indexar_por_chave(dados.get("classificacao_ingresso", []), "id_parceria_conta")
+    opps_por_conta_gf = _indexar_por_chave(dados.get("opp", []), "id_conta_gf")
+    empenhos_por_parceria = _indexar_por_chave(dados.get("empenho_parceria", []), "id_parceria")
+    dh_por_parceria = _indexar_por_chave(dados.get("documento_habil", []), "id_parceria")
+    op_por_dh = _indexar_por_chave(dados.get("ordem_pagamento", []), "id_documento_habil")
+    pub_por_parceria = _indexar_por_chave(dados.get("publicacao_parceria", []), "id_parceria")
+    dist_por_proposta = _indexar_por_chave(dados.get("distribuicao_recurso_proposta", []), "id_proposta")
+    cat_prop_por_proposta = _indexar_por_chave(dados.get("categoria_despesa_proposta", []), "id_proposta")
+    cat_prog_por_programa = _indexar_por_chave(dados.get("programa_categorias", []), "id_programa")
+    crono_por_proposta = _indexar_por_chave(dados.get("cronograma_desembolso", []), "id_proposta")
+    analises_por_proposta = _indexar_por_chave(dados.get("analise_proposta", []), "id_proposta")
+    tipos_por_analise = _indexar_por_chave(dados.get("tipo_analise_proposta", []), "id_analise_proposta")
+    ind_prop_por_proposta = _indexar_por_chave(dados.get("proposta_resultado_indicador", []), "id_proposta")
+
+    # Emendas no nível de programa: filtra por (id_programa, nr_cnpj_beneficiario_emenda)
+    emendas_prog_por_chave: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for ben in dados.get("beneficiario_emenda_parlamentar", []):
+        id_prog = _chave_join(ben.get("id_programa"))
+        cnpj_ben = _normalizar_cnpj_join(ben.get("nr_cnpj_beneficiario_emenda"))
+        if id_prog and cnpj_ben:
+            emendas_prog_por_chave.setdefault((id_prog, cnpj_ben), []).append(ben)
+
+    indicacoes_por_ben: dict[str, list[dict[str, Any]]] = {}
+    for fonte in ("indicacao_beneficiario", "beneficiario_indicacao"):
+        for ind in dados.get(fonte, []):
+            chaves_ind = {
+                _chave_join(ind.get("id_beneficiario_emenda_parlamentar")),
+                _chave_join(ind.get("id_beneficiario_emenda_parlamentar_programa")),
+            }
+            for ch in chaves_ind:
+                if ch:
+                    indicacoes_por_ben.setdefault(ch, []).append(ind)
+
+    # Cadeia meta_proposta -> etapa_proposta -> item_proposta
+    meta_para_proposta: dict[str, str] = {}
+    for meta in dados.get("meta_proposta", []):
+        id_m = _chave_join(meta.get("id_meta_proposta"))
+        id_p = _chave_join(meta.get("id_proposta"))
+        if id_m and id_p:
+            meta_para_proposta[id_m] = id_p
+
+    etapa_para_proposta: dict[str, str] = {}
+    for etapa in dados.get("etapa_proposta", []):
+        id_e = _chave_join(etapa.get("id_etapa_proposta"))
+        id_p = _chave_join(etapa.get("id_proposta")) or meta_para_proposta.get(
+            _chave_join(etapa.get("id_meta_proposta")), ""
+        )
+        if id_e and id_p:
+            etapa_para_proposta[id_e] = id_p
+
+    itens_por_proposta: dict[str, list[dict[str, Any]]] = {}
+    for item in dados.get("item_proposta", []):
+        id_p = _chave_join(item.get("id_proposta")) or etapa_para_proposta.get(
+            _chave_join(item.get("id_etapa_proposta")), ""
+        )
+        if id_p:
+            itens_por_proposta.setdefault(id_p, []).append(item)
+
+    linhas: list[dict[str, Any]] = []
+    for prop in propostas:
+        id_proposta = _chave_join(prop.get("id_proposta"))
+        id_programa = _chave_join(prop.get("id_programa"))
+        cnpj_prop = _normalizar_cnpj_join(prop.get("cnpj_ente_recebedor"))
+
+        progs = programas_por_id.get(id_programa, [])
+        parcerias = parcerias_por_proposta.get(id_proposta, [])
+        ids_parceria = [_chave_join(p.get("id_parceria")) for p in parcerias]
+
+        contas = _coletar_por_chaves(contas_por_parceria, ids_parceria)
+        ids_conta = [_chave_join(c.get("id_parceria_conta")) for c in contas]
+        ids_conta_gf = [_chave_join(c.get("id_conta_gf")) for c in contas]
+        extratos = _coletar_por_chaves(extratos_por_conta, ids_conta)
+        classificacoes = _coletar_por_chaves(class_por_conta, ids_conta)
+        opps = _coletar_por_chaves(opps_por_conta_gf, ids_conta_gf)
+
+        empenhos = _coletar_por_chaves(empenhos_por_parceria, ids_parceria)
+        dhs = _coletar_por_chaves(dh_por_parceria, ids_parceria)
+        ids_dh = [_chave_join(d.get("id_documento_habil")) for d in dhs]
+        ops = _coletar_por_chaves(op_por_dh, ids_dh)
+        publicacoes = _coletar_por_chaves(pub_por_parceria, ids_parceria)
+
+        dists = dist_por_proposta.get(id_proposta, [])
+        emendas_prog = (
+            emendas_prog_por_chave.get((id_programa, cnpj_prop), [])
+            if (id_programa and cnpj_prop)
+            else []
+        )
+        chaves_ben: list[str] = []
+        for ben in emendas_prog:
+            chaves_ben.append(_chave_join(ben.get("id_beneficiario_emenda_parlamentar")))
+            chaves_ben.append(_chave_join(ben.get("id_beneficiario_emenda_parlamentar_programa")))
+        indicacoes = _coletar_por_chaves(indicacoes_por_ben, chaves_ben)
+
+        cats_prop = cat_prop_por_proposta.get(id_proposta, [])
+        cats_prog = cat_prog_por_programa.get(id_programa, [])
+        itens = itens_por_proposta.get(id_proposta, [])
+        cronos = crono_por_proposta.get(id_proposta, [])
+        analises = analises_por_proposta.get(id_proposta, [])
+        indicadores = ind_prop_por_proposta.get(id_proposta, [])
+
+        dh_ultima = fase_ultima = resultado_ultima = tp_ultima = ""
+        if analises:
+            ultima = max(
+                analises,
+                key=lambda a: _chave_ordenacao_data(_texto_limpo(a.get("dh_analise_proposta"))),
+            )
+            dh_ultima = _texto_limpo(ultima.get("dh_analise_proposta"))
+            fase_ultima = _texto_limpo(ultima.get("in_fase_analise"))
+            resultado_ultima = _texto_limpo(ultima.get("in_resultado_analise"))
+            id_ultima = _chave_join(ultima.get("id_analise_proposta"))
+            tp_ultima = _juntar_unicos(tipos_por_analise.get(id_ultima, []), "tp_analise")
+
+        vl_cred, vl_deb, vl_ext_tipos = _resumir_extrato(extratos)
+        vl_crono_total, vl_crono_origem = _resumir_cronograma(cronos)
+        vl_plan = _para_decimal_seguro(prop.get("vl_total_planejamento_gastos"))
+
+        linhas.append(
+            {
+                "id_proposta": id_proposta,
+                "id_programa": id_programa,
+                "cd_programa": _juntar_unicos(progs, "cd_programa"),
+                "nm_programa": _juntar_unicos(progs, "nm_programa"),
+                "ano_programa": _juntar_unicos(progs, "ano_programa"),
+                "tp_instrumento": _juntar_unicos(progs, "tp_instrumento"),
+                "sg_ente_repassador": _juntar_unicos(progs, "sg_ente_repassador"),
+                "situacao_proposta": _texto_limpo(prop.get("situacao_proposta")),
+                "cnpj_ente_recebedor": _texto_limpo(prop.get("cnpj_ente_recebedor")),
+                "nm_ente_recebedor": _texto_limpo(prop.get("nm_ente_recebedor")),
+                "ds_objeto": _texto_limpo(prop.get("ds_objeto")),
+                "dt_proposta": _texto_limpo(prop.get("dt_proposta")),
+                "vl_total_planejamento_gastos": round(float(vl_plan), 2) if vl_plan is not None else "",
+                "nr_vlr_total": _texto_limpo(prop.get("nr_vlr_total")),
+                "qtd_parcerias": len(parcerias),
+                "id_parceria": _juntar_valores_unicos(ids_parceria),
+                "cd_parceria": _juntar_unicos(parcerias, "cd_parceria"),
+                "nu_externo": _juntar_unicos(parcerias, "nu_externo"),
+                "in_situacao_parceria": _juntar_unicos(parcerias, "in_situacao_parceria"),
+                "cd_processo_sei": _juntar_unicos(parcerias, "cd_processo_sei"),
+                "dh_assinatura": _juntar_unicos(parcerias, "dh_assinatura"),
+                "in_situacao_autorizacao_execucao": _juntar_unicos(parcerias, "in_situacao_autorizacao_execucao"),
+                "qtd_contas": len(contas),
+                "nm_banco": _juntar_unicos(contas, "nm_banco"),
+                "nm_agencia": _juntar_unicos(contas, "nm_agencia"),
+                "tx_numero": _juntar_unicos(contas, "tx_numero"),
+                "tx_conta": _juntar_unicos(contas, "tx_conta"),
+                "tp_conta": _juntar_unicos(contas, "tp_conta"),
+                "vl_saldo_conta_corrente_total": _somar_campo(contas, "vl_saldo_conta_corrente"),
+                "dt_referencia_saldo_conta_corrente_max": _max_data(contas, "dt_referencia_saldo_conta_corrente"),
+                "vl_saldo_conta_investimento_total": _somar_campo(contas, "vl_saldo_conta_investimento"),
+                "dt_referencia_saldo_investimento_max": _max_data(contas, "dt_referencia_saldo_conta_investimento"),
+                "qtd_lancamentos_extrato": len(extratos),
+                "dt_movimento_extrato_max": _max_data(extratos, "dt_movimento_lancamento_extrato_bancario"),
+                "vl_extrato_credito": vl_cred,
+                "vl_extrato_debito": vl_deb,
+                "vl_extrato_por_transacao": vl_ext_tipos,
+                "vl_classificado_total": _somar_campo(classificacoes, "vl_classificado"),
+                "vl_nao_classificado_total": _somar_campo(classificacoes, "vl_nao_classificado"),
+                "vl_captado_aprovado_total": _somar_campo(classificacoes, "vl_captado_aprovado"),
+                "vl_aguardando_analise_total": _somar_campo(classificacoes, "vl_aguardando_analise"),
+                "nr_emenda_proposta": _juntar_unicos(dists, "nr_emenda_proposta"),
+                "nm_parlamentar_proposta": _juntar_unicos(dists, "nm_parlamentar_proposta"),
+                "in_tipo_emenda_parlamentar_proposta": _juntar_unicos(dists, "in_tipo_emenda_parlamentar_proposta"),
+                "in_tipo_gnd": _juntar_unicos(dists, "in_tipo_gnd"),
+                "in_tipo_distribuicao": _juntar_unicos(dists, "in_tipo_distribuicao"),
+                "vl_emenda_proposta_total": _somar_campo(dists, "valor_emenda"),
+                "vl_emenda_prog_gnd3_total": _somar_campo(emendas_prog, "vl_gnd3"),
+                "vl_emenda_prog_gnd4_total": _somar_campo(emendas_prog, "vl_gnd4"),
+                "vl_emenda_prog_total": _somar_campo(emendas_prog, "vl_total_emenda"),
+                "nm_solicitante_emenda": _juntar_unicos(indicacoes, "nm_solicitante"),
+                "tp_solicitante_emenda": _juntar_unicos(indicacoes, "tp_solicitante"),
+                "categoria_despesa_proposta": _juntar_unicos(cats_prop, "categoria_despesa_proposta"),
+                "subcategoria_despesa_proposta": _juntar_unicos(cats_prop, "subcategoria_despesa_proposta"),
+                "categoria_despesa_programa": _juntar_unicos(cats_prog, "categoria_despesa_programa"),
+                "subcategoria_despesa_programa": _juntar_unicos(cats_prog, "subcategoria_despesa_programa"),
+                "in_categoria_despesa": _juntar_unicos(itens, "in_categoria_despesa"),
+                "nm_classificacao_despesa_1": _juntar_unicos(
+                    itens, "classificacao_despesa_nm_classificacao_despesa_1", "nm_classificacao_despesa_1"
+                ),
+                "nm_classificacao_despesa_2": _juntar_unicos(
+                    itens, "classificacao_despesa_nm_classificacao_despesa_2", "nm_classificacao_despesa_2"
+                ),
+                "nm_classificacao_despesa_path": _juntar_unicos(
+                    itens, "classificacao_despesa_nm_classificacao_despesa_path", "nm_classificacao_despesa_path"
+                ),
+                "qtd_itens_proposta": len(itens),
+                "vl_total_itens_proposta": _somar_campo(itens, "vl_total_item"),
+                "qtd_empenhos": len(empenhos),
+                "nr_empenho": _juntar_unicos(empenhos, "nr_empenho"),
+                "numero_nota_empenho_gerada": _juntar_unicos(empenhos, "numero_nota_empenho_gerada"),
+                "in_situacao_siafi": _juntar_unicos(empenhos, "in_situacao_siafi"),
+                "autor_emenda": _juntar_unicos(empenhos, "autor_emenda"),
+                "vl_empenho_total": _somar_campo(empenhos, "valor_empenho"),
+                "vl_operacao_empenho_total": _somar_campo(empenhos, "valor_operacao_empenho"),
+                "qtd_documentos_habeis": len(dhs),
+                "nr_documento_habil": _juntar_unicos(dhs, "nr_documento_habil"),
+                "vl_documento_habil_total": _somar_campo(dhs, "vl_documento_habil"),
+                "qtd_ordens_pagamento": len(ops),
+                "nr_ordem_pagamento": _juntar_unicos(ops, "nr_ordem_pagamento"),
+                "nr_ordem_bancaria": _juntar_unicos(ops, "nr_ordem_bancaria"),
+                "vl_ordem_pagamento_total": _somar_campo(ops, "vl_ordem_pagamento"),
+                "dt_emissao_ordem_bancaria_max": _max_data(ops, "dt_emissao_ordem_bancaria"),
+                "qtd_opps": len(opps),
+                "dt_publicacao_max": _max_data(publicacoes, "dt_publicacao"),
+                "ds_numero_dou": _juntar_unicos(publicacoes, "ds_numero_dou"),
+                "ds_url_documento_publicado": _juntar_unicos(publicacoes, "ds_url_documento_publicado"),
+                "vl_cronograma_total": vl_crono_total,
+                "vl_cronograma_por_origem": vl_crono_origem,
+                "dh_ultima_analise": dh_ultima,
+                "in_fase_ultima_analise": fase_ultima,
+                "in_resultado_ultima_analise": resultado_ultima,
+                "tp_ultima_analise": tp_ultima,
+                "qtd_resultados_indicadores": len(indicadores),
+            }
+        )
+
+    return linhas
+
+
+# =============================================================================
 # ORQUESTRAÇÃO DA COLETA EM CASCATA E ESCRITA SEGURA
 # =============================================================================
 def _registrar_status(
@@ -1367,6 +1915,7 @@ def executar_sincronizacao(
     ids_parceria_conta: list[str] = []
     ids_conta_gf: list[str] = []
     ids_historico_parceria: list[str] = []
+    dados_consolidado: dict[str, list[dict[str, Any]]] = {}
 
     def deve_executar(ep: str) -> bool:
         return ep in executar
@@ -1397,9 +1946,11 @@ def executar_sincronizacao(
                     "id_beneficiario_emenda_parlamentar_programa",
                     "id_beneficiario_emenda_parlamentar",
                 ),
-                extrair_filhos=(ep in gravar and EXTRAIR_ABAS_FILHAS.get("beneficiario_indicacao", True)),
+                extrair_filhos=((ep in gravar and EXTRAIR_ABAS_FILHAS.get("beneficiario_indicacao", True)) or GERAR_ABA_CONSOLIDADO),
             )
             beneficiario_ok = True
+            dados_consolidado["beneficiario_emenda_parlamentar"] = pais
+            dados_consolidado["beneficiario_indicacao"] = filhos_ind
             logger.info(
                 "/%s: %d registro(s) únicos, %d página(s), %d ID(s) beneficiário (%.2fs).",
                 ep,
@@ -1445,6 +1996,7 @@ def executar_sincronizacao(
                     ep, "id_beneficiario_emenda_parlamentar", ids_beneficiario
                 )
                 dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                dados_consolidado["indicacao_beneficiario"] = dedup
                 logger.info(
                     "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
                     ep,
@@ -1496,9 +2048,11 @@ def executar_sincronizacao(
                 pais,
                 campo_array="categorias_despesa_proposta",
                 campos_fk=("id_proposta",),
-                extrair_filhos=(ep in gravar and EXTRAIR_ABAS_FILHAS.get("categoria_despesa_proposta", True)),
+                extrair_filhos=((ep in gravar and EXTRAIR_ABAS_FILHAS.get("categoria_despesa_proposta", True)) or GERAR_ABA_CONSOLIDADO),
             )
             proposta_ok = True
+            dados_consolidado["proposta"] = pais
+            dados_consolidado["categoria_despesa_proposta"] = filhos_cat
             logger.info(
                 "/%s: %d registro(s) únicos, %d página(s), %d ID(s) programa acumulados (%.2fs).",
                 ep,
@@ -1569,9 +2123,12 @@ def executar_sincronizacao(
                         pais,
                         campo_array=campo_arr,
                         campos_fk=("id_programa",),
-                        extrair_filhos=(ep in gravar and EXTRAIR_ABAS_FILHAS.get(aba_filha, True)),
+                        extrair_filhos=((ep in gravar and EXTRAIR_ABAS_FILHAS.get(aba_filha, True)) or (GERAR_ABA_CONSOLIDADO and aba_filha == "programa_categorias")),
                     )
                     dados_filhas[aba_filha] = filhos
+
+                dados_consolidado["programa"] = pais
+                dados_consolidado["programa_categorias"] = dados_filhas["programa_categorias"]
 
                 logger.info(
                     "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
@@ -1624,6 +2181,8 @@ def executar_sincronizacao(
                 )
                 ids_etapa_proposta = coletar_ids_unicos(filhos_etapas, "id_etapa_proposta")
                 meta_ok = True
+                dados_consolidado["meta_proposta"] = pais
+                dados_consolidado["etapa_proposta"] = filhos_etapas
                 logger.info(
                     "/%s: %d meta(s), %d etapa(s), %d id_etapa_proposta únicos, %d página(s) (%.2fs).",
                     ep,
@@ -1677,6 +2236,7 @@ def executar_sincronizacao(
                 normalizados = normalizar_objetos_embutidos(
                     dedup, campos_dict=("classificacao_despesa",)
                 )
+                dados_consolidado["item_proposta"] = normalizados
                 logger.info(
                     "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
                     ep,
@@ -1712,6 +2272,7 @@ def executar_sincronizacao(
             try:
                 brutos, pags = api.coletar_por_valores(ep, "id_proposta", ids_proposta)
                 dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                dados_consolidado["cronograma_desembolso"] = dedup
                 logger.info(
                     "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
                     ep,
@@ -1751,8 +2312,10 @@ def executar_sincronizacao(
                     dedup,
                     campo_array="tipos_analise",
                     campos_fk=("id_analise_proposta", "id_proposta"),
-                    extrair_filhos=(ep in gravar and EXTRAIR_ABAS_FILHAS.get("tipo_analise_proposta", True)),
+                    extrair_filhos=((ep in gravar and EXTRAIR_ABAS_FILHAS.get("tipo_analise_proposta", True)) or GERAR_ABA_CONSOLIDADO),
                 )
+                dados_consolidado["analise_proposta"] = pais
+                dados_consolidado["tipo_analise_proposta"] = filhos_tipos
                 logger.info(
                     "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
                     ep,
@@ -1799,6 +2362,7 @@ def executar_sincronizacao(
             try:
                 brutos, pags = api.coletar_por_valores(ep, "id_proposta", ids_proposta)
                 dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                dados_consolidado["proposta_resultado_indicador"] = dedup
                 logger.info(
                     "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
                     ep,
@@ -1848,6 +2412,7 @@ def executar_sincronizacao(
                     brutos.extend(brutos_ben)
                     pags += pags_ben
                 dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                dados_consolidado["distribuicao_recurso_proposta"] = dedup
                 logger.info(
                     "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
                     ep,
@@ -1890,9 +2455,11 @@ def executar_sincronizacao(
                     dedup,
                     campo_array="publicacoes_parceria",
                     campos_fk=("id_parceria", "id_proposta"),
-                    extrair_filhos=(ep in gravar and EXTRAIR_ABAS_FILHAS.get("publicacao_parceria", True)),
+                    extrair_filhos=((ep in gravar and EXTRAIR_ABAS_FILHAS.get("publicacao_parceria", True)) or GERAR_ABA_CONSOLIDADO),
                 )
                 parceria_ok = True
+                dados_consolidado["parceria"] = pais
+                dados_consolidado["publicacao_parceria"] = filhos_pub
                 logger.info(
                     "/%s: %d parceria(s), %d página(s) (%.2fs).",
                     ep,
@@ -1939,6 +2506,7 @@ def executar_sincronizacao(
             try:
                 brutos, pags = api.coletar_por_valores(ep, "id_parceria", ids_parceria)
                 dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                dados_consolidado["empenho_parceria"] = dedup
                 logger.info(
                     "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
                     ep,
@@ -1977,6 +2545,7 @@ def executar_sincronizacao(
                 dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
                 ids_documento_habil = coletar_ids_unicos(dedup, "id_documento_habil")
                 dh_ok = True
+                dados_consolidado["documento_habil"] = dedup
                 logger.info(
                     "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
                     ep,
@@ -2014,6 +2583,7 @@ def executar_sincronizacao(
                     ep, "id_documento_habil", ids_documento_habil
                 )
                 dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                dados_consolidado["ordem_pagamento"] = dedup
                 logger.info(
                     "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
                     ep,
@@ -2057,9 +2627,11 @@ def executar_sincronizacao(
                     dedup,
                     campo_array="classificacoes_ingresso",
                     campos_fk=("id_parceria_conta", "id_parceria"),
-                    extrair_filhos=(ep in gravar and EXTRAIR_ABAS_FILHAS.get("classificacao_ingresso", True)),
+                    extrair_filhos=((ep in gravar and EXTRAIR_ABAS_FILHAS.get("classificacao_ingresso", True)) or GERAR_ABA_CONSOLIDADO),
                 )
                 conta_ok = True
+                dados_consolidado["parceria_conta"] = pais
+                dados_consolidado["classificacao_ingresso"] = filhos_class
                 logger.info(
                     "/%s: %d conta(s), %d id_conta_gf não nulos, %d página(s) (%.2fs).",
                     ep,
@@ -2109,6 +2681,7 @@ def executar_sincronizacao(
                     ep, "id_parceria_conta", ids_parceria_conta
                 )
                 dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                dados_consolidado["extrato_bancario"] = dedup
                 logger.info(
                     "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
                     ep,
@@ -2144,6 +2717,7 @@ def executar_sincronizacao(
             try:
                 brutos, pags = api.coletar_por_valores(ep, "id_conta_gf", ids_conta_gf)
                 dedup = deduplicar_por_pk(brutos, PKS_ENDPOINTS[ep])
+                dados_consolidado["opp"] = dedup
                 logger.info(
                     "/%s: %d registro(s) únicos, %d página(s) (%.2fs).",
                     ep,
@@ -2239,6 +2813,65 @@ def executar_sincronizacao(
                     )
             except Exception as exc:  # noqa: BLE001
                 _registrar_falha_endpoint(ep, exc, falhas_endpoints, resumo_abas, gravar)
+
+    # -------------------------------------------------------------------------
+    # 21. ABA CONSOLIDADA (1 LINHA POR PROPOSTA, EM MEMÓRIA)
+    # -------------------------------------------------------------------------
+    if GERAR_ABA_CONSOLIDADO:
+        if not deve_executar("proposta"):
+            _registrar_status(
+                resumo_abas,
+                ABA_CONSOLIDADO,
+                "IGNORADO",
+                detalhe="Endpoint /proposta não executado.",
+            )
+        elif not proposta_ok:
+            _registrar_status(
+                resumo_abas,
+                ABA_CONSOLIDADO,
+                "FALHA_PAI",
+                detalhe="Dependência /proposta falhou; aba preservada.",
+            )
+            logger.warning(
+                "Aba '%s' não atualizada (/proposta falhou); aba existente preservada.",
+                ABA_CONSOLIDADO,
+            )
+        elif deve_executar("parceria") and not parceria_ok:
+            _registrar_status(
+                resumo_abas,
+                ABA_CONSOLIDADO,
+                "FALHA_PAI",
+                detalhe="Dependência /parceria falhou; aba preservada.",
+            )
+            logger.warning(
+                "Aba '%s' não atualizada (/parceria falhou); aba existente preservada.",
+                ABA_CONSOLIDADO,
+            )
+        else:
+            t0 = time.monotonic()
+            try:
+                linhas_consolidado = construir_consolidado(dados_consolidado)
+                _executar_etapa_escrita(
+                    sheets,
+                    ABA_CONSOLIDADO,
+                    linhas_consolidado,
+                    pk="id_proposta",
+                    paginas=0,
+                    resumo_abas=resumo_abas,
+                    falhas_escrita=falhas_escrita,
+                    colunas_prioritarias=COLUNAS_PRIORITARIAS_CONSOLIDADO,
+                )
+                logger.info(
+                    "Aba '%s' construída: %d proposta(s) (%.2fs).",
+                    ABA_CONSOLIDADO,
+                    len(linhas_consolidado),
+                    time.monotonic() - t0,
+                )
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc)[:500]
+                falhas_escrita[ABA_CONSOLIDADO] = msg
+                logger.error("Erro ao construir aba '%s': %s", ABA_CONSOLIDADO, msg)
+                _registrar_status(resumo_abas, ABA_CONSOLIDADO, "FALHA_ESCRITA", detalhe=msg)
 
     # -------------------------------------------------------------------------
     # ATUALIZAÇÃO DA ABA _controle E EXIT CODE
